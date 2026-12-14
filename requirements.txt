@@ -1,6 +1,6 @@
-streamlit>=1.38,<2
-pdf2docx>=0.5.8
-PyMuPDF>=1.24
-pytesseract>=0.3.13
-Pillow>=10.4
-python-docx>=1.1.2
+streamlit
+pdf2docx
+pymupdf
+pytesseract
+pillow
+python-docx

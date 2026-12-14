@@ -10,7 +10,7 @@ from typing import Any
 import fitz  # PyMuPDF
 import pytesseract
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageOps, ImageEnhance, ImageFilter
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Inches, Pt, RGBColor
@@ -212,47 +212,55 @@ def configure_tesseract() -> None:
 
 
 def make_docx_from_ocr(pdf_bytes: bytes, language: str, include_page_breaks: bool) -> bytes:
+    """Create an editable DOCX from scanned pages with higher-resolution OCR.
+
+    300 DPI + grayscale/contrast preprocessing + PSM 6 are more reliable
+    for clean, document-like scans than the original 144 DPI / PSM 3 setup.
+    OCR cannot perfectly recreate the original page design; this output is
+    optimized for editable text rather than pixel-perfect layout.
+    """
     configure_tesseract()
     pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
     document = Document()
 
     section = document.sections[0]
-    section.top_margin = Inches(0.7)
-    section.bottom_margin = Inches(0.7)
-    section.left_margin = Inches(0.8)
-    section.right_margin = Inches(0.8)
+    section.top_margin = Inches(0.65)
+    section.bottom_margin = Inches(0.65)
+    section.left_margin = Inches(0.75)
+    section.right_margin = Inches(0.75)
 
     styles = document.styles
     styles["Normal"].font.name = "Arial"
     styles["Normal"].font.size = Pt(10.5)
     styles["Normal"].font.color.rgb = RGBColor(35, 43, 59)
 
-    title = document.add_heading("Document converti par OCR", level=0)
-    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    subtitle = document.add_paragraph(f"Langue OCR : {language.upper()} · {len(pdf)} page(s)")
-    subtitle.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    for run in subtitle.runs:
-        run.font.size = Pt(9)
-        run.font.color.rgb = RGBColor(112, 124, 146)
-
     for index, page in enumerate(pdf):
         if index > 0 and include_page_breaks:
             document.add_page_break()
 
-        pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
-        image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
-        text = pytesseract.image_to_string(image, lang=language, config="--psm 3")
+        # 300 DPI instead of 144 DPI: more pixels for small print and accents.
+        pix = page.get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72), alpha=False)
+        image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
+        image = ImageOps.autocontrast(image, cutoff=1)
+        image = ImageEnhance.Contrast(image).enhance(1.15)
+        # Mild denoising; avoid aggressive thresholding that can erase thin glyphs.
+        image = image.filter(ImageFilter.MedianFilter(size=3))
+
+        # PSM 6 assumes a uniform text block and reduces chaotic reading order
+        # on ordinary scanned documents. Preserve line breaks as paragraphs.
+        config = "--oem 1 --psm 6 -c preserve_interword_spaces=1"
+        text = pytesseract.image_to_string(image, lang=language, config=config)
 
         if text.strip():
-            # Preserve paragraph breaks without trying to guess complex page layout.
             for block in re.split(r"\n\s*\n", text.strip()):
                 cleaned = "\n".join(line.rstrip() for line in block.splitlines()).strip()
                 if cleaned:
                     paragraph = document.add_paragraph(cleaned)
                     paragraph.paragraph_format.space_after = Pt(5)
+                    paragraph.paragraph_format.line_spacing = 1.05
         else:
-            p = document.add_paragraph("[Aucun texte reconnu sur cette page.]")
-            p.runs[0].italic = True
+            paragraph = document.add_paragraph("[Aucun texte reconnu sur cette page.]")
+            paragraph.runs[0].italic = True
 
     pdf.close()
     output = io.BytesIO()

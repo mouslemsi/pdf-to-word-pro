@@ -128,17 +128,77 @@ def ocr_text_for_page(page, language: str, dpi: int = 300):
     return pytesseract.image_to_string(image, lang=language, config="--oem 1 --psm 6")
 
 def editable_ocr_docx(pdf_bytes: bytes, language: str):
+    """Reconstruit les lignes OCR avec des positions approximatives dans la page Word."""
+    from docx.enum.text import WD_BREAK
+    from docx.shared import Inches, Pt
+    from docx.enum.section import WD_SECTION
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
     pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
     doc = Document()
-    for i, page in enumerate(pdf):
-        if i:
-            doc.add_page_break()
-        text = ocr_text_for_page(page, language)
-        for block in re.split(r"\n\s*\n", text.strip()):
-            block = "\n".join(line.rstrip() for line in block.splitlines()).strip()
-            if block:
-                p = doc.add_paragraph(block)
-                p.paragraph_format.space_after = Pt(5)
+    for page_index, page in enumerate(pdf):
+        if page_index:
+            sec = doc.add_section(WD_SECTION.NEW_PAGE)
+        else:
+            sec = doc.sections[0]
+        page_w, page_h = page.rect.width, page.rect.height
+        sec.page_width, sec.page_height = Inches(page_w / 72), Inches(page_h / 72)
+        sec.top_margin = Inches(0.25)
+        sec.bottom_margin = Inches(0.25)
+        sec.left_margin = Inches(0.25)
+        sec.right_margin = Inches(0.25)
+
+        pix = page.get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72), alpha=False)
+        image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
+        image = ImageOps.autocontrast(image, cutoff=1)
+        image = ImageEnhance.Contrast(image).enhance(1.12)
+        image = image.filter(ImageFilter.MedianFilter(size=3))
+        data = pytesseract.image_to_data(image, lang=language,
+            config="--oem 1 --psm 3", output_type=pytesseract.Output.DICT)
+
+        # Regroupe les mots par ligne Tesseract et conserve leurs coordonnées.
+        lines = {}
+        for i, raw in enumerate(data["text"]):
+            word = raw.strip()
+            try:
+                conf = float(data["conf"][i])
+            except (TypeError, ValueError):
+                conf = -1
+            if not word or conf < 12:
+                continue
+            key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+            x = data["left"][i] * page_w / image.width
+            y = data["top"][i] * page_h / image.height
+            w = data["width"][i] * page_w / image.width
+            h = data["height"][i] * page_h / image.height
+            entry = lines.setdefault(key, {"words": [], "x0": x, "y0": y, "x1": x+w, "y1": y+h})
+            entry["words"].append((x, word))
+            entry["x0"] = min(entry["x0"], x)
+            entry["y0"] = min(entry["y0"], y)
+            entry["x1"] = max(entry["x1"], x+w)
+            entry["y1"] = max(entry["y1"], y+h)
+
+        ordered = sorted(lines.values(), key=lambda v: (v["y0"], v["x0"]))
+        previous_bottom = 0.0
+        usable_width = page_w - 36
+        for line in ordered:
+            text = " ".join(word for _, word in sorted(line["words"], key=lambda v: v[0]))
+            if not text.strip():
+                continue
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Inches(max(0, line["x0"] - 18) / 72)
+            p.paragraph_format.right_indent = Inches(max(0, page_w - line["x1"] - 18) / 72)
+            gap = max(0, line["y0"] - previous_bottom)
+            p.paragraph_format.space_before = Pt(min(gap, 60))
+            p.paragraph_format.space_after = Pt(0)
+            p.paragraph_format.line_spacing = 1.0
+            run = p.add_run(text)
+            # Approximation de la hauteur typographique à partir de la boîte OCR.
+            font_pt = max(6, min(22, (line["y1"] - line["y0"]) * 0.78))
+            run.font.name = "Arial"
+            run.font.size = Pt(font_pt)
+            previous_bottom = line["y1"]
+
     pdf.close()
     out = io.BytesIO()
     doc.save(out)
@@ -230,7 +290,7 @@ with right:
     st.subheader("2. Choisir le mode")
     mode = st.radio("Mode de conversion", [
         "Word fidèle à l'original",
-        "Word éditable (OCR)",
+        "Word éditable (OCR + disposition)",
         "Word hybride (visuel + OCR)",
         "PDF numérique (reconstruction)",
     ], index=0)
@@ -258,7 +318,7 @@ if start:
                 if mode == "Word fidèle à l'original":
                     data = image_page_docx(raw, dpi=dpi)
                     method = f"Fidèle · pages en images · {dpi} DPI"
-                elif mode == "Word éditable (OCR)":
+                elif mode == "Word éditable (OCR + disposition)":
                     data = editable_ocr_docx(raw, lang)
                     method = "OCR éditable"
                 elif mode == "Word hybride (visuel + OCR)":
